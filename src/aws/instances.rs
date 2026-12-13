@@ -591,46 +591,152 @@ pub async fn fetch_all_spot_prices(clients: &AwsClients) -> Result<Vec<(String, 
         .collect())
 }
 
-/// Terminate instances. Returns list of terminated instance IDs.
+fn selection_regions(
+    explicit: Option<String>,
+    default: String,
+    tracked: Vec<String>,
+) -> HashSet<String> {
+    match explicit {
+        Some(region) => HashSet::from([region]),
+        None => tracked.into_iter().chain([default]).collect(),
+    }
+}
+
+async fn query_regions(region: Option<String>) -> Result<HashSet<String>> {
+    let default = AwsClients::new(region.clone()).await?.region;
+    let tracked = if region.is_none() {
+        crate::state::State::load()?.get_all_regions()
+    } else {
+        Vec::new()
+    };
+    Ok(selection_regions(region, default, tracked))
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn includes_tracked_regions_exactly_once() {
+        let regions = selection_regions(
+            None,
+            "eu-north-1".into(),
+            vec![
+                "eu-north-1".into(),
+                "us-west-1".into(),
+                "ap-southeast-2".into(),
+            ],
+        );
+        assert_eq!(
+            regions,
+            HashSet::from([
+                "eu-north-1".into(),
+                "us-west-1".into(),
+                "ap-southeast-2".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn explicit_region_excludes_other_regions() {
+        let regions = selection_regions(
+            Some("us-east-1".into()),
+            "eu-north-1".into(),
+            vec!["us-west-1".into()],
+        );
+        assert_eq!(regions, HashSet::from(["us-east-1".into()]));
+    }
+}
+
+/// Discover managed instances in the same regions as status. Never auto-select a single instance.
 pub async fn stop_instances(
-    mut instance_ids: Vec<String>,
+    instance_ids: Vec<String>,
     all: bool,
     region: Option<String>,
 ) -> Result<Vec<String>> {
-    // If no IDs given and not --all, show interactive menu (always, even for single instance)
-    if instance_ids.is_empty() && !all {
-        let resolved = resolve_instance_selector_no_auto(None, region.clone()).await?;
-        if let Some(id) = resolved {
-            instance_ids.push(id);
+    if !instance_ids.is_empty() {
+        if all {
+            bail!("Specify instance IDs or --all, not both");
         }
+        return terminate_in_region(instance_ids, region).await;
     }
-
-    let clients = AwsClients::new(region).await?;
-
-    // If --all, find all spotty-managed running instances
-    if all {
-        let resp = ec2::describe_instances(
-            &clients.client,
-            ec2::DescribeInstancesRequest::default()
-                .filters(filter_managed_by_spotty())
-                .filters(filter_running_or_pending()),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        for reservation in resp.reservations.iter().flat_map(|l| &l.item) {
-            for instance in reservation.instances.iter().flat_map(|l| &l.item) {
-                if let Some(ref id) = instance.instance_id {
-                    instance_ids.push(id.clone());
-                }
-            }
-        }
+    let mut queries = tokio::task::JoinSet::new();
+    for r in query_regions(region).await? {
+        queries.spawn(async move {
+            let items = managed_instances(Some(r.clone()), filter_active_states())
+                .await
+                .with_context(|| format!("Discovering instances in {r}"))?;
+            Ok::<_, anyhow::Error>((r, items))
+        });
     }
-
-    if instance_ids.is_empty() {
+    let mut choices = Vec::new();
+    while let Some(result) = queries.join_next().await {
+        let (r, items) = result??;
+        choices.extend(items.into_iter().map(|item| (r.clone(), item)));
+    }
+    if choices.is_empty() {
         return Ok(Vec::new());
     }
+    if !all {
+        choices.sort_by(|(a, x), (b, y)| {
+            (a, &x.name, &x.instance_id).cmp(&(b, &y.name, &y.instance_id))
+        });
+        eprintln!("Select an instance to terminate:");
+        for (i, (r, item)) in choices.iter().enumerate() {
+            eprintln!(
+                "  {}. {} ({}, {}, {})",
+                i + 1,
+                item.name,
+                item.instance_id,
+                r,
+                item.instance_type
+            );
+        }
+        eprint!("Enter number (1-{}): ", choices.len());
+        io::stderr().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let index = input.trim().parse::<usize>().context("Invalid number")?;
+        let (r, item) = choices
+            .get(index.checked_sub(1).context("Invalid selection")?)
+            .context("Invalid selection")?;
+        return terminate_in_region(vec![item.instance_id.clone()], Some(r.clone())).await;
+    }
+    let mut by_region: HashMap<String, Vec<String>> = HashMap::new();
+    for (r, item) in choices {
+        by_region.entry(r).or_default().push(item.instance_id);
+    }
+    let mut requests = tokio::task::JoinSet::new();
+    for (r, ids) in by_region {
+        requests.spawn(async move {
+            terminate_in_region(ids, Some(r.clone()))
+                .await
+                .with_context(|| format!("Terminating instances in {r}"))
+        });
+    }
+    let mut terminated = Vec::new();
+    let mut errors = Vec::new();
+    while let Some(result) = requests.join_next().await {
+        match result.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(ids) => terminated.extend(ids),
+            Err(e) => errors.push(format!("{e:#}")),
+        }
+    }
+    if !errors.is_empty() {
+        bail!(
+            "Termination requested for {:?}. Errors: {}",
+            terminated,
+            errors.join(", ")
+        );
+    }
+    Ok(terminated)
+}
 
+async fn terminate_in_region(
+    instance_ids: Vec<String>,
+    region: Option<String>,
+) -> Result<Vec<String>> {
+    let clients = AwsClients::new(region).await?;
     let req = ec2::TerminateInstancesRequest {
         instance_ids: ec2::InstanceIdStringList::from(instance_ids.clone()),
         ..Default::default()
@@ -653,17 +759,7 @@ pub async fn instance_status(
     all: bool,
     region: Option<String>,
 ) -> Result<Vec<InstanceInfo>> {
-    // Collect regions to query using HashSet for efficient deduplication
-    let mut regions_to_query: HashSet<String> = HashSet::new();
-
-    // Add regions from state file
-    if let Ok(state) = crate::state::State::load() {
-        regions_to_query.extend(state.get_all_regions());
-    }
-
-    // Add user's region (let AwsClients resolve from CLI/config/AWS SDK)
-    let user_clients = AwsClients::new(region).await?;
-    regions_to_query.insert(user_clients.region.clone());
+    let regions_to_query = query_regions(region).await?;
 
     let mut all_instances: Vec<InstanceInfo> = Vec::new();
 
@@ -1283,45 +1379,54 @@ pub struct RunningInstance {
 
 /// Get list of running spotty-managed instances.
 pub async fn get_running_instances(region: Option<String>) -> Result<Vec<RunningInstance>> {
+    managed_instances(region, filter_running_or_pending()).await
+}
+
+async fn managed_instances(
+    region: Option<String>,
+    states: ec2::Filter,
+) -> Result<Vec<RunningInstance>> {
     let clients = AwsClients::new(region).await?;
+    let mut instances = Vec::new();
+    let mut req = ec2::DescribeInstancesRequest::default()
+        .filters(filter_managed_by_spotty())
+        .filters(states);
+    loop {
+        let resp = ec2::describe_instances(&clients.client, req.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        for reservation in resp.reservations.iter().flat_map(|l| &l.item) {
+            for instance in reservation.instances.iter().flat_map(|l| &l.item) {
+                let Some(instance_id) = instance.instance_id.clone() else {
+                    continue;
+                };
+                let name = instance
+                    .tags
+                    .as_ref()
+                    .iter()
+                    .flat_map(|l| &l.item)
+                    .find(|t| t.key.as_deref() == Some("Name"))
+                    .and_then(|t| t.value.as_deref())
+                    .unwrap_or("-")
+                    .to_string();
+                let instance_type = instance
+                    .instance_type
+                    .as_ref()
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let public_ip = instance.public_ip_address.clone();
 
-    let resp = ec2::describe_instances(
-        &clients.client,
-        ec2::DescribeInstancesRequest::default()
-            .filters(filter_managed_by_spotty())
-            .filters(filter_running_or_pending()),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    let mut instances: Vec<RunningInstance> = Vec::new();
-
-    for reservation in resp.reservations.iter().flat_map(|l| &l.item) {
-        for instance in reservation.instances.iter().flat_map(|l| &l.item) {
-            let instance_id = instance.instance_id.as_deref().unwrap_or("-").to_string();
-            let name = instance
-                .tags
-                .as_ref()
-                .iter()
-                .flat_map(|l| &l.item)
-                .find(|t| t.key.as_deref() == Some("Name"))
-                .and_then(|t| t.value.as_deref())
-                .unwrap_or("-")
-                .to_string();
-            let instance_type = instance
-                .instance_type
-                .as_ref()
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            let public_ip = instance.public_ip_address.clone();
-
-            instances.push(RunningInstance {
-                instance_id,
-                name,
-                instance_type,
-                public_ip,
-            });
+                instances.push(RunningInstance {
+                    instance_id,
+                    name,
+                    instance_type,
+                    public_ip,
+                });
+            }
         }
+
+        let Some(next) = resp.next_token else { break };
+        req.next_token = Some(next);
     }
 
     // Sort by name for consistent ordering

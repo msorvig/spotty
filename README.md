@@ -371,6 +371,8 @@ spotty deploy ./myapp --instance i-0123456789abcdef0
 
 ### 7. Terminate Instances
 
+Without IDs, discovery uses the `ManagedBy=spotty` tag and includes pending, running, stopping and stopped instances. The default scope includes your configured region plus regions in this machine’s tracking file. Use `--region` for a specific region, including one absent from local state. An explicit list of IDs goes to the selected or default region. Termination is irreversible.
+
 ```bash
 # Single instance
 spotty stop i-0123456789abcdef0
@@ -378,8 +380,14 @@ spotty stop i-0123456789abcdef0
 # Multiple instances
 spotty stop i-abc123 i-def456 i-ghi789
 
-# Terminate all spotty-managed instances
+# Select a managed instance from the same regions as spotty status
+spotty stop
+
+# Terminate all managed instances in the default and locally tracked regions
 spotty stop --all
+
+# Limit termination to one region
+spotty stop --all --region us-west-1
 ```
 
 ## Custom AMI Images

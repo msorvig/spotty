@@ -156,11 +156,11 @@ enum Commands {
         /// Instance IDs to terminate (or use --all)
         instance_ids: Vec<String>,
 
-        /// Terminate all spotty-managed instances
+        /// Terminate all Spotty-managed instances in the default and locally tracked regions
         #[arg(long, short)]
         all: bool,
 
-        /// AWS region
+        /// Limit discovery and termination to this AWS region
         #[arg(long, short)]
         region: Option<String>,
     },
@@ -635,7 +635,7 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("No instances to terminate.");
             } else {
                 for id in &terminated {
-                    println!("Terminated: {}", id);
+                    println!("Termination requested: {}", id);
                 }
             }
         }
